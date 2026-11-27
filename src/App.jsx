@@ -10,7 +10,7 @@ export default function App() {
   function handleSubmit(event) {
     event.preventDefault()
     // An empty box becomes NaN so computeGrade rejects it like any other bad input
-    const score = input.trim() === '' ? NaN : Number(input)
+    const score = input.trim() === '' ? Number.NaN : Number(input)
     try {
       setResult(computeGrade(score))
       setError('')
