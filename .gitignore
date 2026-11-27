@@ -1,0 +1,9 @@
+node_modules/
+coverage/
+dist/
+*.tar.gz
+.scannerwork/
+.env
+.env.*
+*.log
+.DS_Store

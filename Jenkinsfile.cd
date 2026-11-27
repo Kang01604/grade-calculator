@@ -1,0 +1,176 @@
+// CD pipeline for the job "grade-calculator-cd".
+// Deploys an artifact that the main-branch CI job already built and archived.
+// It never runs npm run build: it only extracts the artifact, builds the nginx
+// image from the Dockerfile inside it, starts a container, waits for it to be
+// healthy, then publishes the image to GitHub Container Registry (GHCR).
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        // Nothing from the repo is needed here; the artifact has everything
+        skipDefaultCheckout()
+    }
+
+    parameters {
+        string(name: 'CI_BUILD_NUMBER', defaultValue: '',
+               description: 'Build number of the main-branch CI run to deploy (e.g. 12)')
+        choice(name: 'ENVIRONMENT', choices: ['DEV', 'TEST', 'ACC', 'PROD'],
+               description: 'Target environment (PROD waits for manual approval)')
+    }
+
+    environment {
+        // Multibranch job name / branch
+        CI_JOB = 'grade-calculator-ci/main'
+    }
+
+    stages {
+        stage('Validate Parameters') {
+            steps {
+                script {
+                    def ciBuild = (params.CI_BUILD_NUMBER ?: '').trim()
+                    if (!(ciBuild ==~ /\d+/)) {
+                        error "CI_BUILD_NUMBER must be a main-branch build number like 12, got '${params.CI_BUILD_NUMBER}'"
+                    }
+
+                    // One container and one port per environment, all on the same Docker host
+                    def ports = [DEV: '8081', TEST: '8082', ACC: '8083', PROD: '8084']
+                    def envLower = params.ENVIRONMENT.toLowerCase()
+
+                    env.CI_BUILD = ciBuild
+                    env.ENV_LOWER = envLower
+                    env.APP_PORT = ports[params.ENVIRONMENT]
+                    env.APP_NAME = "grade-calculator-${envLower}"
+                    env.IMAGE_TAG = "grade-calculator:${envLower}-${ciBuild}"
+                    env.ARTIFACT = "react-app-${ciBuild}.tar.gz"
+
+                    // GHCR image names must be lowercase: ghcr.io/<github-user>/grade-calculator
+                    withCredentials([usernamePassword(credentialsId: 'github-pat',
+                                                      usernameVariable: 'GH_USER',
+                                                      passwordVariable: 'GH_TOKEN')]) {
+                        env.GHCR_OWNER = env.GH_USER.toLowerCase()
+                    }
+                    env.GHCR_IMAGE = "ghcr.io/${env.GHCR_OWNER}/grade-calculator"
+
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.ENVIRONMENT} <- CI #${ciBuild}"
+
+                    echo "Selected CI build : #${env.CI_BUILD} (${env.CI_JOB})"
+                    echo "Environment       : ${params.ENVIRONMENT}"
+                    echo "Container / port  : ${env.APP_NAME} on port ${env.APP_PORT}"
+                }
+            }
+        }
+
+        stage('Retrieve Artifact') {
+            steps {
+                deleteDir()
+                copyArtifacts(projectName: env.CI_JOB,
+                              selector: specific(env.CI_BUILD),
+                              filter: env.ARTIFACT,
+                              fingerprintArtifacts: true)
+                sh 'ls -l "$ARTIFACT"'
+            }
+        }
+
+        stage('Extract') {
+            steps {
+                sh 'mkdir -p release && tar -xzf "$ARTIFACT" -C release'
+                sh 'ls -R release'
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                dir('release') {
+                    // The source label links the GHCR package to the GitHub repo
+                    sh 'docker build --label "org.opencontainers.image.source=https://github.com/$GHCR_OWNER/grade-calculator" -t "$IMAGE_TAG" .'
+                }
+            }
+        }
+
+        stage('Approve PROD') {
+            when { expression { params.ENVIRONMENT == 'PROD' } }
+            steps {
+                // Pauses until someone clicks the button in Jenkins; no answer in 15 minutes
+                // aborts the build before anything on PROD is touched
+                timeout(time: 15, unit: 'MINUTES') {
+                    input message: "Deploy CI build #${env.CI_BUILD} to PROD (port ${env.APP_PORT})?",
+                          ok: 'Deploy to PROD'
+                }
+            }
+        }
+
+        stage('Deploy Container') {
+            steps {
+                // Replace the previous container of this environment only
+                sh 'docker rm -f "$APP_NAME" >/dev/null 2>&1 || true'
+                sh 'docker run -d --name "$APP_NAME" -p "$APP_PORT:80" --restart unless-stopped "$IMAGE_TAG"'
+            }
+        }
+
+        stage('Verify Deployment') {
+            steps {
+                // Images with a HEALTHCHECK: wait for Docker to report "healthy".
+                // Older artifacts without one: request the page from nginx directly.
+                sh '''
+                    HAS_HEALTHCHECK=$(docker inspect --format '{{if .Config.Healthcheck}}yes{{else}}no{{end}}' "$APP_NAME")
+
+                    if [ "$HAS_HEALTHCHECK" = "yes" ]; then
+                        STATUS=none
+                        for i in $(seq 1 30); do
+                            STATUS=$(docker inspect --format '{{.State.Health.Status}}' "$APP_NAME")
+                            if [ "$STATUS" = "healthy" ]; then
+                                echo "Verified: $APP_NAME is healthy (CI build #$CI_BUILD, $ENVIRONMENT, port $APP_PORT)"
+                                docker ps --filter "name=$APP_NAME" --format "table {{.Names}}\\t{{.Image}}\\t{{.Ports}}\\t{{.Status}}"
+                                exit 0
+                            fi
+                            if [ "$STATUS" = "unhealthy" ]; then
+                                break
+                            fi
+                            sleep 2
+                        done
+                        echo "$APP_NAME did not become healthy (last status: $STATUS)"
+                        docker inspect --format '{{json .State.Health}}' "$APP_NAME" || true
+                        docker logs "$APP_NAME" || true
+                        exit 1
+                    fi
+
+                    echo "This image has no HEALTHCHECK (artifact built before health checks were added); checking the page directly"
+                    for i in $(seq 1 10); do
+                        if docker exec "$APP_NAME" wget -q -O /dev/null http://127.0.0.1/; then
+                            echo "Verified: $APP_NAME serves the app (CI build #$CI_BUILD, $ENVIRONMENT, port $APP_PORT)"
+                            docker ps --filter "name=$APP_NAME" --format "table {{.Names}}\\t{{.Image}}\\t{{.Ports}}\\t{{.Status}}"
+                            exit 0
+                        fi
+                        sleep 2
+                    done
+                    echo "App did not respond inside $APP_NAME after 20 seconds"
+                    docker logs "$APP_NAME" || true
+                    exit 1
+                '''
+            }
+        }
+
+        stage('Publish Image') {
+            steps {
+                // Runs only after the deployment was verified, so GHCR never gets a broken image.
+                // Tags: ci-<N> (fixed, one per CI build) and the environment name (moves to the latest deploy)
+                withCredentials([usernamePassword(credentialsId: 'github-pat',
+                                                  usernameVariable: 'GH_USER',
+                                                  passwordVariable: 'GH_TOKEN')]) {
+                    sh '''
+                        # No command tracing here, so the token never appears in the console
+                        set +x
+                        echo "$GH_TOKEN" | docker login ghcr.io -u "$GH_USER" --password-stdin
+                        docker tag "$IMAGE_TAG" "$GHCR_IMAGE:ci-$CI_BUILD"
+                        docker tag "$IMAGE_TAG" "$GHCR_IMAGE:$ENV_LOWER"
+                        docker push "$GHCR_IMAGE:ci-$CI_BUILD"
+                        docker push "$GHCR_IMAGE:$ENV_LOWER"
+                        docker logout ghcr.io
+                        echo "Published $GHCR_IMAGE:ci-$CI_BUILD and $GHCR_IMAGE:$ENV_LOWER"
+                    '''
+                }
+            }
+        }
+    }
+}
